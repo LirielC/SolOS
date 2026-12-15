@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SolOS 1.0 · Reproducible release builder & validator
+# SolOS 1.0 · Reproducible release builder & validato
 # Usage: PROFILE=cpu bash scripts/release.sh   (or PROFILE=cuda)
 set -euo pipefail
 

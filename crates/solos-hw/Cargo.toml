@@ -1,0 +1,6 @@
+[package]
+name = "solos-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardware telemetry, physical CPU topology pinning, and sidebar renderer for SolOS 2.0"

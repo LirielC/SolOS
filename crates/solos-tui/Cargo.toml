@@ -1,0 +1,15 @@
+[package]
+name = "solos-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust terminal frontend and CLI orchestrator for SolOS 2.0"
+
+[[bin]]
+name = "solos"
+path = "src/main.rs"
+
+[dependencies]
+solos-hw = { path = "../solos-hw" }
+solos-loader = { path = "../solos-loader" }
+solos-rag = { path = "../solos-rag" }

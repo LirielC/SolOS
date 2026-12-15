@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .database import DOC_EXTS, Memory, clean, discover_models, files, format_size
-from .engine import Cancelled, Config, Engine
+from .engine import Cancelled, Config, Engine, find_draft_model
 from .monitor import Monitor
 from .performance import autotune, benchmark, describe
 
@@ -15,7 +15,7 @@ HELP = """F2 /modelos · /usar N · /camadas auto|0–999 · /threads 1–128 ·
 F3 /monitor · /status · /cpu · /gpu · /memoria · /stats
 F4 /performance · /benchmark [comparar|monitor] · /autotune [rapido|completo] · /resultados
 F5 /docs · /indexar · /rag · /historico
-F6 /config · /tema [ambar|mono] · /modo [classic|tui] (próximo boot)
+F6 /config · /pensar · /draft auto|off|N · /kv f16|q8_0|q4_0 · /tema [ambar|mono]
 /idioma auto|pt|en · /language auto|pt|en · /novo ou /new
 Esc cancela · PgUp/PgDn rolam · F10 ou /sair desliga"""
 
@@ -120,7 +120,7 @@ class App:
                     if self.engine.cancelled.is_set() or isinstance(exc, Cancelled):
                         self.say("Cancelado")
                         self.engine.cancelled.clear()
-                        if self.current:
+                        if self.current and not self.ready():
                             self.send("state", "Recuperando modelo")
                             try:
                                 self.engine.start(self.current, self.config(self.current))
@@ -147,11 +147,23 @@ class App:
             return Config(layers=999, auto=True)
         return Config(int(self.mem.get("layers", "24")))
 
+    def resolve_draft(self, model, cfg):
+        models = getattr(self, "models", [])
+        if cfg.draft == "off":
+            return None
+        if cfg.draft and cfg.draft != "auto":
+            return next((p for p in models if p.name == cfg.draft), None)
+        return find_draft_model(model, models)
+
     def load(self, model, cfg):
         old = self.current if self.ready() else None
+        draft = self.resolve_draft(model, cfg)
         self.send("state", "Carregando " + model.name)
         try:
-            self.engine.start(model, cfg)
+            if draft is not None:
+                self.engine.start(model, cfg, draft=draft)
+            else:
+                self.engine.start(model, cfg)
             changes = {"model": model.name, "profile:" + model.name: json.dumps(asdict(cfg))}
             if model.name == "qwen3-8b-q4_k_m.gguf":
                 changes["qwen3_selected"] = "1"
@@ -164,12 +176,17 @@ class App:
                 self.current = model
             raise
         self.current = model
-        extra = ""
+        extras = []
         if self.engine.info.get("auto"):
             layers_info = self.engine.info.get("layers", self.engine.info.get("requested_layers", ""))
             tag = "Auto VRAM · ajuste OOM" if self.engine.info.get("oom_fallback") else "Auto VRAM"
-            extra = f" · {tag} ({layers_info})" if layers_info != "" else f" · {tag}"
-        self.say(f"Pronto {model.name} · {self.engine.info['load']} s{extra}")
+            extras.append(f"{tag} ({layers_info})" if layers_info != "" else tag)
+        if self.engine.info.get("draft"):
+            extras.append("Draft " + self.engine.info["draft"])
+        if cfg.reasoning:
+            extras.append("Reasoning ON")
+        suffix = (" · " + " · ".join(extras)) if extras else ""
+        self.say(f"Pronto {model.name} · {self.engine.info['load']} s{suffix}")
 
     def emit(self, delta):
         self.partial.append(delta)
@@ -201,6 +218,23 @@ class App:
                 raise ValueError("Modelo inexistente")
             model = self.models[int(arg) - 1]
             self.load(model, self.config(model))
+        elif op in ("/pensar", "/think") and self.current:
+            cur = self.config(self.current)
+            nxt = not cur.reasoning if not arg else arg.lower() in ("on", "1", "sim", "true")
+            self.load(self.current, replace(cur, reasoning=nxt))
+        elif op == "/kv" and self.current:
+            if arg not in ("f16", "q8_0", "q4_0"):
+                raise ValueError("/kv f16|q8_0|q4_0")
+            self.load(self.current, replace(self.config(self.current), kv_quant=arg))
+        elif op == "/draft" and self.current:
+            cur = self.config(self.current)
+            if arg in ("", "auto", "off"):
+                self.load(self.current, replace(cur, draft=arg or "auto"))
+            else:
+                idx = int(arg)
+                if not 1 <= idx <= len(self.models):
+                    raise ValueError("Modelo draft inexistente")
+                self.load(self.current, replace(cur, draft=self.models[idx - 1].name))
         elif op in ("/camadas", "/threads", "/contexto") and self.current:
             if op == "/camadas" and arg.lower() == "auto":
                 self.load(self.current, replace(self.config(self.current), layers=999, auto=True))

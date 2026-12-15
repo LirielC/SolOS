@@ -1,0 +1,6 @@
+[package]
+name = "solos-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast GGUF metadata inspector, VRAM estimator, speculative decoding pairer, and USB prefetcher for SolOS 2.0"

@@ -33,6 +33,11 @@ if [[ -n ${RUNTIME:-} ]]; then
     cp -L "$RUNTIME/llama-server" root/usr/bin/
     cp -a "$RUNTIME"/*.so* root/usr/bin/
 fi
+if [[ -n ${RUST_BIN_DIR:-} ]]; then
+    for bin in solos solos-loader sol-sync; do
+        [[ -x "$RUST_BIN_DIR/$bin" ]] && cp -L "$RUST_BIN_DIR/$bin" root/usr/bin/
+    done
+fi
 if [[ -n ${NVIDIA_ROOT:-} ]]; then
     cp -r "$NVIDIA_ROOT"/. root/
 fi

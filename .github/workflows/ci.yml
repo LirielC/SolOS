@@ -22,3 +22,6 @@ jobs:
 
       - name: Validate custom kernel configuration
         run: bash kernel.sh --check-only
+
+      - name: Run Rust workspace tests (SolOS 2.0 crates)
+        run: cargo test --workspace

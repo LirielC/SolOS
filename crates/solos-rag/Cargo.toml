@@ -1,0 +1,6 @@
+[package]
+name = "solos-rag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-speed vector cosine similarity, RRF hybrid ranking, and structure-aware chunking for SolOS 2.0"

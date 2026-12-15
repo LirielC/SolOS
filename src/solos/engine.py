@@ -32,12 +32,19 @@ class Config:
     threads: int = 6
     context: int = 8192
     auto: bool = False
+    flash_attn: bool = True
+    kv_quant: str = "q8_0"
+    reasoning: bool = False
+    draft: str = ""
 
     def __post_init__(self):
         if not (
-            0 <= self.layers <= 999 and 1 <= self.threads <= 128 and 128 <= self.context <= 131072
+            0 <= self.layers <= 999
+            and 1 <= self.threads <= 128
+            and 128 <= self.context <= 131072
+            and self.kv_quant in ("f16", "q8_0", "q4_0")
         ):
-            raise ValueError("Camadas 0–999, threads 1–128, contexto 128–131072")
+            raise ValueError("Camadas 0–999, threads 1–128, contexto 128–131072, kv f16|q8_0|q4_0")
 
 
 _GGUF_SCALARS = {
@@ -75,6 +82,8 @@ def _read_gguf_val(f, vtype):
         slen = struct.unpack("<Q", raw_len)[0]
         if slen > 16 * 1024 * 1024:
             raise ValueError("GGUF string too large")
+        if slen <= 256:
+            return f.read(slen).decode("utf-8", errors="ignore")
         f.seek(slen, os.SEEK_CUR)
         return None
     if vtype == 9:  # array
@@ -91,36 +100,73 @@ def _read_gguf_val(f, vtype):
     raise ValueError(f"Unknown GGUF value type {vtype}")
 
 
-def gguf_layers(model):
+def gguf_meta(model):
+    meta = {}
     try:
         with model.open("rb") as f:
             hdr = f.read(24)
             if len(hdr) != 24 or hdr[:4] != b"GGUF":
-                return None
+                return meta
             version, _, kv_count = struct.unpack("<IQQ", hdr[4:])
             if version not in (2, 3) or kv_count > 65536:
-                return None
+                return meta
             for _ in range(kv_count):
                 raw_klen = f.read(8)
                 if len(raw_klen) != 8:
-                    return None
+                    return meta
                 klen = struct.unpack("<Q", raw_klen)[0]
                 if klen > 4096:
-                    return None
+                    return meta
                 key = f.read(klen).decode("utf-8", errors="ignore")
                 raw_t = f.read(4)
                 if len(raw_t) != 4:
-                    return None
+                    return meta
                 vtype = struct.unpack("<I", raw_t)[0]
                 val = _read_gguf_val(f, vtype)
-                if key.endswith(".block_count") and isinstance(val, int) and val > 0:
-                    return val + 1
+                if key == "general.architecture" and isinstance(val, str) and val:
+                    meta["arch"] = val
+                elif key.endswith(".block_count") and isinstance(val, int) and val > 0:
+                    meta["layers"] = val + 1
+                if "arch" in meta and "layers" in meta:
+                    break
     except (OSError, EOFError, ValueError, struct.error):
+        return meta
+    return meta
+
+
+def gguf_layers(model):
+    return gguf_meta(model).get("layers")
+
+
+def find_draft_model(target, models):
+    try:
+        target_size = target.stat().st_size
+    except OSError:
         return None
-    return None
+    if target_size < 2 * 1024**3:
+        return None
+    target_arch = gguf_meta(target).get("arch")
+    if not target_arch:
+        return None
+    candidates = []
+    for candidate in models:
+        if candidate == target:
+            continue
+        try:
+            size = candidate.stat().st_size
+        except OSError:
+            continue
+        if size <= 0 or size > min(target_size * 0.25, 1.5 * 1024**3):
+            continue
+        if gguf_meta(candidate).get("arch") == target_arch:
+            candidates.append((size, candidate))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
 
 
-def estimate_layers(model, context, free_mib, total_layers=None):
+def estimate_layers(model, context, free_mib, total_layers=None, kv_quant="q8_0"):
     if free_mib is None or free_mib <= 0:
         return 0
     try:
@@ -130,7 +176,8 @@ def estimate_layers(model, context, free_mib, total_layers=None):
     if model_mib <= 0:
         return 0
     reserve = max(640, round(free_mib * 0.10))
-    kv_mib = max(64, round(context * 0.08))
+    kv_scale = {"f16": 0.08, "q8_0": 0.045, "q4_0": 0.025}.get(kv_quant, 0.045)
+    kv_mib = max(64, round(context * kv_scale))
     usable = free_mib - reserve - kv_mib
     if usable <= 0:
         return 0
@@ -212,9 +259,18 @@ class Engine:
         self.info = {}
         self.config = Config()
         self.model = None
+        self._response = None
 
     def cancel(self):
         self.cancelled.set()
+        resp = self._response
+        if resp is not None:
+            # Instant slot cancellation without restarting llama-server or reloading from USB.
+            try:
+                resp.close()
+            except OSError:
+                pass
+            return
         proc = self.process
         if proc and not self.idle.is_set() and proc.poll() is None:
             proc.terminate()
@@ -240,10 +296,12 @@ class Engine:
             if match:
                 actual, total = int(match[1]), match[2]
             # b13269 can claim offload even on CPU-only builds.
-            allocation = re.search(r"CUDA[0-9]+ model buffer size\s*=\s*([0-9.]+)", line)
-            if allocation and float(allocation[1]) > 0:
+            allocation = re.search(
+                r"(CUDA|Vulkan)[0-9]+ model buffer size\s*=\s*([0-9.]+)", line
+            )
+            if allocation and float(allocation[2]) > 0:
                 cuda = True
-                info["backend"] = "CUDA"
+                info["backend"] = allocation[1]
             if total and (allocation or match):
                 info["layers"] = f"{actual if cuda else 0}/{total}"
             context = re.search(r"n_ctx_slot = (\d+)", line)
@@ -266,7 +324,7 @@ class Engine:
             {"Content-Type": "application/json", "Authorization": "Bearer " + self.key},
         )
 
-    def _launch(self, model, config, layers):
+    def _launch(self, model, config, layers, draft=None):
         self.stop()
         self.model, self.config = model, config
         self.stats = {}
@@ -278,7 +336,7 @@ class Engine:
             "--no-ui",
             "--embedding",
             "--reasoning",
-            "off",
+            "on" if config.reasoning else "off",
             "--api-key",
             self.key,
             "-m",
@@ -289,6 +347,12 @@ class Engine:
             str(config.context),
             "-t",
             str(config.threads),
+            "--batch-size",
+            "1024",
+            "--ubatch-size",
+            "512",
+            "--cache-reuse",
+            "256",
             "--parallel",
             "1",
             "--verbosity",
@@ -298,6 +362,13 @@ class Engine:
             "--port",
             "8080",
         ]
+        if config.flash_attn:
+            args.extend(["--flash-attn", "on"])
+        if config.kv_quant in ("q8_0", "q4_0"):
+            args.extend(["--cache-type-k", config.kv_quant, "--cache-type-v", config.kv_quant])
+        if draft is not None:
+            args.extend(["-md", str(draft), "--draft-max", "8", "--draft-min", "2", "--draft-p-min", "0.7"])
+            self.info["draft"] = draft.name
         now = time.monotonic()
         self.process = subprocess.Popen(
             args,
@@ -333,21 +404,29 @@ class Engine:
             self.stop()
             raise
 
-    def start(self, model, layers, vram_mib=None):
+    def start(self, model, layers, vram_mib=None, draft=None):
         config = layers if isinstance(layers, Config) else Config(int(layers))
         with model.open("rb") as f:
             if f.read(4) != b"GGUF":
                 raise ValueError("Cabeçalho GGUF inválido")
         if not config.auto:
-            self._launch(model, config, config.layers)
+            if draft is not None:
+                self._launch(model, config, config.layers, draft=draft)
+            else:
+                self._launch(model, config, config.layers)
             return
         total_layers = gguf_layers(model)
         free_mib = vram_info()[0] if vram_mib is None else vram_mib
-        target = estimate_layers(model, config.context, free_mib, total_layers)
+        target = estimate_layers(
+            model, config.context, free_mib, total_layers, kv_quant=config.kv_quant
+        )
         fallback = False
         while True:
             try:
-                self._launch(model, config, target)
+                if draft is not None:
+                    self._launch(model, config, target, draft=draft)
+                else:
+                    self._launch(model, config, target)
                 self.info["auto"] = True
                 self.info["requested_layers"] = target
                 if fallback:
@@ -380,12 +459,14 @@ class Engine:
         start = time.monotonic()
         try:
             with HTTP.open(req, timeout=900) as response:
+                self._response = response
                 return consume(response, emit, self.stats, start, self.cancelled)
         except Exception:
             if self.cancelled.is_set():
                 raise Cancelled() from None
             raise
         finally:
+            self._response = None
             self.idle.set()
 
     def embed(self, texts):

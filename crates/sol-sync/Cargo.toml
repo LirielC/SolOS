@@ -1,0 +1,6 @@
+[package]
+name = "sol-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated, allowlisted GitHub file sync helper for SolOS 2.0 with memory-zeroized tokens"
