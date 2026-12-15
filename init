@@ -1,0 +1,62 @@
+#!/bin/busybox sh
+export PATH=/bin:/usr/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm
+ip link set lo up
+export HOME=/tmp PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 SOL_DATA=/data
+export LD_LIBRARY_PATH=/usr/local/lib:/lib/x86_64-linux-gnu
+for m in $(cat /modules); do insmod "$m"; done
+echo 1 > /proc/sys/kernel/modules_disabled
+/usr/bin/loadkeys -q -u -C /dev/tty1 /abnt2.map || echo "Falha ao ativar ABNT2"
+echo "SolOS: procurando volume USB SOL_DATA"
+for i in $(seq 1 45); do
+    for p in /sys/class/block/sd*2; do
+        [ "$(cat "$p/partition" 2>/dev/null)" = 2 ] || continue
+        case "$(readlink -f "$p")" in
+            */usb[0-9]*/*) ;;
+            *) continue ;;
+        esac
+        dev=/dev/${p##*/}
+        [ "$(/usr/bin/blkid -s LABEL -o value "$dev")" = SOL_DATA ] || continue
+        [ "$(/usr/bin/blkid -s UUID -o value "$dev")" = "$(cat /data.uuid)" ] || continue
+        mount -t ext4 -o nodev,nosuid,noexec "$dev" /data && break 2
+    done
+    sleep 1
+done
+if grep -q ' /data ' /proc/mounts; then
+    if [ -e /proc/driver/nvidia/version ]; then
+        mknod /dev/nvidiactl c 195 255
+        mknod /dev/nvidia0 c 195 0
+        major=$(awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+        [ -z "$major" ] || mknod /dev/nvidia-uvm c "$major" 0
+        chmod 660 /dev/nvidia*
+        chown 0:1000 /dev/nvidia*
+    fi
+    export SOL_PART=${dev##*/} LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=linux TERMINFO=/usr/share/terminfo
+    # Only the sibling of the verified USB data volume is eligible.
+    extra=${dev%2}3
+    if [ -b "$extra" ] && [ "$(/usr/bin/blkid -s LABEL -o value "$extra")" = SOL_MODELS ]; then
+        mkdir -p /models
+        if mount -t exfat -o ro,nodev,nosuid,noexec,uid=1000,gid=1000 "$extra" /models; then
+            export SOL_MODELS=/models
+        fi
+    fi
+    case "$(cat /proc/cmdline)" in *console=ttyS*) export SOL_MODE=classic ;; esac
+    mkdir -p /data/docs /data/models
+    chown -h 1000:1000 /data /data/docs /data/models
+    /usr/bin/setfont -C /dev/tty1 /lat15.psf || echo "Fonte padrao do kernel"
+    /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs /usr/bin/python3 /sol.py
+    sync
+    [ -z "$SOL_MODELS" ] || umount /models
+    umount /data
+else
+    echo "SOL_DATA ausente. Desligando."
+    sleep 5
+fi
+poweroff -f
+

@@ -1,0 +1,5 @@
+ca6c90bd99ecb40ab8f336b7b2084c5c169b924c1793f17c148e6e8821da12db pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-compute-580_580.178.04-0ubuntu0.24.04.1_amd64.deb
+0100b9df02a44fd4038bf4f0b98e3f8699bfb6c398d8eeac3c607af34f96a2f8 pool/main/l/linux-signed/linux-image-6.8.0-151-generic_6.8.0-151.151_amd64.deb
+b1784b7a049c8b1841bcb464bb2b8d101a0c265bf2263059d815bef1f4aed91a pool/main/l/linux/linux-modules-6.8.0-151-generic_6.8.0-151.151_amd64.deb
+a8643505345783e062a1755394251a7e1f540e4c40815e9707759caae52aa973 pool/restricted/l/linux-restricted-signatures/linux-modules-nvidia-580-open-6.8.0-151-generic_6.8.0-151.151_amd64.deb
+f1aa627d2d0c17a924fa447abd6729c047292cc0d7c8c7104eafd8b73a2fcc19 pool/restricted/n/nvidia-graphics-drivers-580/nvidia-firmware-580-580.178.04_580.178.04-0ubuntu0.24.04.1_amd64.deb

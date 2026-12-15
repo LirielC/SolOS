@@ -1,0 +1,14 @@
+data/
+out/
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+*.gguf
+*.img
+*.efi
+*.db
+*.part
+
+# Personal hardware-bound USB scripts (not for public distribution)
+scripts/update-adata.ps1
+scripts/setup-sol-models.ps1
