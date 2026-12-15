@@ -26,5 +26,6 @@ work=$(dirname "$img")
 
 cp "$img" "out/SolOS-1.0-${profile}.img"
 cp "$work/BOOTX64.EFI" "out/SolOS-1.0-${profile}.efi"
+cp "$work/BOOTX64.EFI.json" "out/SolOS-1.0-${profile}.efi.json"
 sha256sum "out/SolOS-1.0-${profile}.img" "out/SolOS-1.0-${profile}.efi" | tee "out/SHA256SUMS-1.0-${profile}"
 echo "SolOS 1.0 ($profile) release ready in out/"

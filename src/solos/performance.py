@@ -1,8 +1,11 @@
 import json
 import os
 import statistics
+import tempfile
 from dataclasses import asdict, replace
+from pathlib import Path
 
+from .database import Memory, system_prompt
 from .engine import Cancelled, estimate_layers, gguf_layers
 from .monitor import hardware, vram_info
 
@@ -23,6 +26,29 @@ def summary(rows):
 
 def describe(row):
     actual = row.get("actual", {})
+    if row.get("experiment") == "carga":
+        first = row["boot"]
+        comparison = "" if row["same_backend"] else " · backend, camadas ou contexto mudaram"
+        return (
+            f"{row['model']} · 1ª carga {first['load']} s ({first.get('layers', 'N/D')}) · "
+            f"recarga {actual['load']} s ({actual.get('layers', 'N/D')}){comparison}"
+        )
+    if row.get("experiment") == "contexto":
+        return (
+            f"CTX {actual.get('ctx', 'N/D')} (pedido {row['context']}) · "
+            f"{actual.get('backend', 'N/D')} {actual.get('layers', 'N/D')} · "
+            f"KV {actual.get('kv_fallback', row['kv_quant'])} · "
+            f"VRAM {row.get('vram_used', 'N/D')} MiB · "
+            f"TTFT {row.get('ttft', 'N/D')} ms · {row.get('tps', 'N/D')} tok/s"
+        )
+    if row.get("scenario"):
+        return (
+            f"{row['scenario']} · {row['model']} · {actual.get('backend', 'N/D')} "
+            f"{actual.get('layers', 'N/D')} · recarga {actual.get('load', 'N/D')} s · "
+            + (row.get("error") or (
+                f"TTFT {row.get('ttft', 'N/D')} ms · {row.get('tps', 'N/D')} tok/s"
+            ))
+        )
     hw = row.get("hardware", {})
     return (
         f"{row['model']} · {actual.get('backend', 'N/D')} · {actual.get('layers', 'N/D')} camadas "
@@ -35,7 +61,164 @@ def describe(row):
     )
 
 
+def benchmark_qwen3(app):
+    engine, model = app.engine, app.current
+    if not model.name.lower().startswith("qwen3-8b-"):
+        raise ValueError("Selecione o Qwen3 8B em F2 para executar este benchmark")
+    config = engine.config
+    draft_name = engine.info.get("draft")
+    draft = next((p for p in app.models if p.name == draft_name), None)
+    options = {"draft": draft} if draft else {}
+    app.send("state", "Benchmark Qwen3 · recarregando modelo")
+    try:
+        engine.start(model, config, **options)
+    except (RuntimeError, OSError, ValueError):
+        if not engine.cancelled.is_set() and not app.ready():
+            try:
+                engine.start(model, config, **options)
+            except (RuntimeError, OSError, ValueError) as recovery:
+                app.say(f"Falha ao recuperar o modelo · {recovery}")
+        raise
+    actual = engine.info.copy()
+    question = "Explique em quatro passos como verificar um backup local."
+    short = [
+        {"role": "system", "content": system_prompt(question, "pt", [])},
+        {"role": "user", "content": question},
+    ]
+    topics = (
+        "O backup local protege o histórico, os documentos e as configurações. ",
+        "O manifesto registra o tamanho dos arquivos e seus hashes SHA-256. ",
+        "A restauração de teste copia os dados para uma pasta isolada. ",
+    )
+    history = [
+        message
+        for topic in topics
+        for message in (
+            {"role": "user", "content": "Descreva esta etapa do projeto: " + topic},
+            {"role": "assistant", "content": (topic * 12)[:700]},
+        )
+    ]
+    with tempfile.TemporaryDirectory(prefix="solos-bench-") as directory:
+        memory = Memory(Path(directory))
+        try:
+            memory.docs.mkdir()
+            (memory.docs / "backup.txt").write_text(
+                "Protocolo SOL-BACKUP. Gere o SHA-256 antes da cópia. "
+                "Compare o hash do destino e teste a restauração em pasta isolada.",
+                encoding="utf-8",
+            )
+            memory.index()
+            doc_question = "Quais passos o protocolo SOL-BACKUP recomenda para verificar a cópia?"
+
+            def document():
+                memory.new_chat(model.name)
+                memory.ask(model.name, doc_question, lambda messages: engine.generate(messages, benchmark=True))
+
+            for label, run in (
+                ("Chat curto", lambda: engine.generate(short, benchmark=True)),
+                ("Conversa longa", lambda: engine.generate(short[:1] + history + short[1:], benchmark=True)),
+                ("Documentos (RAG lexical)", document),
+            ):
+                samples = []
+                report = dict(
+                    model=model.name, scenario=label, actual=actual,
+                    monitor=app.monitor.enabled.is_set(), **asdict(config),
+                )
+                try:
+                    for index in range(4):
+                        if engine.cancelled.is_set():
+                            raise Cancelled()
+                        step = f"{index}/3" if index else "aquecimento"
+                        app.send("state", f"Benchmark Qwen3 · {label} · {step}")
+                        run()
+                        if index:
+                            samples.append(engine.stats.copy())
+                    report.update(summary(samples), samples=samples)
+                except (RuntimeError, OSError, ValueError) as error:
+                    if engine.cancelled.is_set():
+                        raise Cancelled() from error
+                    report["error"] = str(error)
+                with app.mem.db:
+                    app.mem.db.execute(
+                        "INSERT INTO benchmarks(result) VALUES (?)", (json.dumps(report),)
+                    )
+                app.say(describe(report))
+        finally:
+            memory.db.close()
+
+
+def benchmark_profile(app, mode):
+    engine, model = app.engine, app.current
+    if not model.name.lower().startswith("qwen3-8b-"):
+        raise ValueError("Selecione o Qwen3 8B em F2")
+    original = engine.config
+    original_info = engine.info.copy()
+    draft = next((p for p in app.models if p.name == original_info.get("draft")), None)
+    options = {"draft": draft} if draft else {}
+    reports = []
+    if mode == "carga":
+        first = app.boot_model
+        if not first or first[0] != model:
+            raise ValueError("O Qwen3 8B precisa ser o modelo carregado automaticamente neste boot")
+        _, boot_config, boot_info = first
+        if boot_config != original or boot_info.get("draft") != original_info.get("draft"):
+            raise ValueError("Restaure o perfil do boot ou reinicie com o perfil atual")
+    try:
+        if mode == "carga":
+            app.send("state", "Benchmark · recarregando Qwen3 8B")
+            engine.start(model, original, **options)
+            actual = engine.info.copy()
+            same = all(
+                boot_info.get(key) == actual.get(key)
+                for key in ("backend", "layers", "ctx", "kv_fallback")
+            )
+            reports.append(dict(
+                experiment=mode, model=model.name, boot=boot_info, actual=actual,
+                same_backend=same, profile=asdict(original),
+            ))
+        else:
+            for context in (4096, 8192):
+                config = replace(original, context=context, kv_quant="q8_0", flash_attn=True)
+                app.send("state", f"Benchmark · carregando contexto {context}")
+                engine.start(model, config, **options)
+                actual = engine.info.copy()
+                free, total = vram_info()
+                samples = []
+                for index in range(4):
+                    if engine.cancelled.is_set():
+                        raise Cancelled()
+                    step = f"{index}/3" if index else "aquecimento"
+                    app.send("state", f"Benchmark · contexto {context} · {step}")
+                    engine.generate(PROMPT, benchmark=True)
+                    if index:
+                        samples.append(engine.stats.copy())
+                reports.append(dict(
+                    experiment=mode, model=model.name, actual=actual, samples=samples,
+                    vram_used=total - free if total is not None and free is not None else "N/D",
+                    **asdict(config), **summary(samples),
+                ))
+    finally:
+        if engine.cancelled.is_set():
+            engine.stop()
+        elif engine.config != original or not app.ready():
+            app.send("state", "Restaurando perfil do chat")
+            engine.start(model, original, **options)
+    with app.mem.db:
+        app.mem.db.executemany(
+            "INSERT INTO benchmarks(result) VALUES (?)",
+            ((json.dumps(report),) for report in reports),
+        )
+    for report in reports:
+        app.say(describe(report))
+
+
 def benchmark(app, mode):
+    if mode in ("contexto", "carga"):
+        benchmark_profile(app, mode)
+        return
+    if mode == "qwen3":
+        benchmark_qwen3(app)
+        return
     engine = app.engine
     original = engine.config
     model = app.current

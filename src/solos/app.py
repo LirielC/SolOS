@@ -4,16 +4,17 @@ import queue
 import sqlite3
 import threading
 from dataclasses import asdict, replace
+from functools import cached_property
 from pathlib import Path
 
 from .database import DOC_EXTS, Memory, clean, discover_models, files, format_size
 from .engine import Cancelled, Config, Engine, find_draft_model
-from .monitor import Monitor
+from .monitor import GPU, Monitor
 from .performance import autotune, benchmark, describe
 
 HELP = """F2 /modelos · /usar N · /camadas auto|0–999 · /threads 1–128 · /contexto 128–131072
 F3 /monitor · /status · /cpu · /gpu · /memoria · /stats
-F4 /performance · /benchmark [comparar|monitor] · /autotune [rapido|completo] · /resultados
+F4 /performance · /benchmark [qwen3|contexto|carga|comparar|monitor] · /autotune [rapido|completo] · /resultados
 F5 /docs · /indexar · /rag · /historico
 F6 /config · /pensar · /draft auto|off|N · /kv f16|q8_0|q4_0 · /tema [ambar|mono]
 /idioma auto|pt|en · /language auto|pt|en · /novo ou /new
@@ -54,6 +55,14 @@ def details(data, group):
 
 
 class App:
+    @cached_property
+    def gpu_name(self):
+        gpu = GPU()
+        try:
+            return gpu.sample().get("name")
+        finally:
+            gpu.close()
+
     def __init__(self, root, classic=False):
         self.root = root
         self.classic = classic
@@ -62,6 +71,7 @@ class App:
         self.commands = queue.Queue(1)
         self.events = queue.Queue(256)
         self.current = None
+        self.boot_model = None
         self.preference = None
         self.partial = []
         self.question = ""
@@ -102,10 +112,15 @@ class App:
                 preferred = upgrade
             index = next((i for i, p in enumerate(self.models, 1) if p.name == preferred), 1)
             cmd = f"/usar {index}" if self.models else "/modelos"
+            initial = True
             while cmd != "/sair":
                 self.partial, self.question = [], ""
                 try:
                     self.execute(cmd)
+                    if initial and self.ready() and os.getenv("SOL_PART"):
+                        self.boot_model = (
+                            self.current, self.engine.config, self.engine.info.copy()
+                        )
                 except Exception as exc:
                     if self.question:
                         try:
@@ -128,6 +143,7 @@ class App:
                                 self.say(str(err))
                     else:
                         self.say("Erro · " + str(exc))
+                initial = False
                 self.send("ready", "")
                 cmd = self.commands.get()
         finally:
@@ -157,6 +173,8 @@ class App:
 
     def load(self, model, cfg):
         old = self.current if self.ready() else None
+        old_process = self.engine.process if old else None
+        old_config = self.engine.config if old else None
         draft = self.resolve_draft(model, cfg)
         self.send("state", "Carregando " + model.name)
         try:
@@ -169,11 +187,19 @@ class App:
                 changes["qwen3_selected"] = "1"
             if any(self.mem.get(k) != v for k, v in changes.items()):
                 self.mem.update(changes)
-        except Exception:
+        except Exception as error:
             if old and not self.engine.cancelled.is_set():
-                self.engine.start(old, self.config(old))
-            elif not old:
-                self.current = model
+                if self.engine.process is not old_process or not self.ready():
+                    self.send("state", "Recuperando " + old.name)
+                    try:
+                        previous_draft = self.resolve_draft(old, old_config)
+                        options = {"draft": previous_draft} if previous_draft else {}
+                        self.engine.start(old, old_config, **options)
+                    except Exception as recovery:
+                        raise RuntimeError(
+                            f"{error} · Falha ao recuperar {old.name}: {recovery}"
+                        ) from recovery
+                self.say("Modelo anterior disponível · " + old.name)
             raise
         self.current = model
         extras = []
@@ -183,6 +209,8 @@ class App:
             extras.append(f"{tag} ({layers_info})" if layers_info != "" else tag)
         if self.engine.info.get("draft"):
             extras.append("Draft " + self.engine.info["draft"])
+        if self.engine.info.get("kv_fallback"):
+            extras.append("Cache KV incompatível · usando F16")
         if cfg.reasoning:
             extras.append("Reasoning ON")
         suffix = (" · " + " · ".join(extras)) if extras else ""
@@ -271,8 +299,8 @@ class App:
         elif op == "/stats":
             self.say(stats(self.engine))
         elif op == "/benchmark":
-            if not self.ready() or arg not in ("", "comparar", "monitor"):
-                raise ValueError("Carregue um modelo e use /benchmark [comparar|monitor]")
+            if not self.ready() or arg not in ("", "qwen3", "contexto", "carga", "comparar", "monitor"):
+                raise ValueError("Carregue um modelo e use /benchmark [qwen3|contexto|carga|comparar|monitor]")
             benchmark(self, arg)
         elif op == "/autotune":
             if not self.ready() or arg not in ("", "rapido", "completo"):
@@ -281,7 +309,7 @@ class App:
         elif op in ("/performance", "/resultados"):
             self.say(
                 stats(self.engine)
-                + "\n/benchmark · /benchmark comparar · /benchmark monitor · /autotune [rapido|completo]"
+                + "\n/benchmark [qwen3|contexto|carga|comparar|monitor] · /autotune [rapido|completo]"
             )
             for ts, raw in self.mem.db.execute(
                 "SELECT created,result FROM benchmarks ORDER BY rowid DESC LIMIT 8"
@@ -339,6 +367,12 @@ class App:
                 cmd,
                 lambda m: self.engine.generate(m, self.emit),
                 embed=self.engine.embed,
+                runtime={
+                    "model": self.current.name,
+                    "backend": self.engine.info.get("backend"),
+                    "gpu_layers": self.engine.info.get("layers"),
+                    "nvidia_device": self.gpu_name,
+                },
             )
             self.send("finish", " · ".join(sources))
         elif cmd:

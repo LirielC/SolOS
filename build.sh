@@ -76,6 +76,13 @@ objcopy --add-section .osrel=osrel --change-section-vma .osrel=$((image_base+0x2
   --add-section .linux="$vmlinuz" --change-section-vma .linux=$((image_base+0x2000000)) \
   --add-section .initrd=initrd --change-section-vma .initrd=$((image_base+0x5000000)) \
   "$stub" BOOTX64.EFI
+python3 -c 'import hashlib,json,pathlib
+with open("BOOTX64.EFI", "rb") as f:
+    digest = hashlib.file_digest(f, "sha256").hexdigest()
+pathlib.Path("BOOTX64.EFI.json").write_text(json.dumps({
+    "schema": 1, "data_uuid": pathlib.Path("root/data.uuid").read_text().strip(),
+    "sha256": digest
+}) + "\n")'
 esp=${ESP_MIB:-128}
 data=${DATA_MIB:-128}
 truncate -s "$esp"M esp.fat

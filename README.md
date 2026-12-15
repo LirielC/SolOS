@@ -8,7 +8,7 @@ Boot any x86-64 UEFI PC directly into a fast, zero-telemetry AI terminal — no 
 
 [![Release](https://img.shields.io/badge/release-v1.0.0-f59e0b?style=flat-square)](https://github.com/LirielC/SolOS/releases/tag/v1.0.0)
 [![SolOS 2.0](https://img.shields.io/badge/SolOS%202.0-Rust%20Core%20Alpha-ea580c?style=flat-square)](#rust-native-workspace-solos-20)
-[![CI](https://img.shields.io/badge/CI-44%20Python%20%2B%2012%20Rust%20Tests-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![CI](https://img.shields.io/badge/CI-52%20Python%20%2B%2012%20Rust%20Tests-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-x86--64%20UEFI-111827?style=flat-square)](#system-architecture)
 [![Offline](https://img.shields.io/badge/network-100%25%20offline-059669?style=flat-square)](SECURITY.md)
@@ -82,6 +82,8 @@ Ready-to-flash UEFI GPT USB images (zero proprietary binaries) are published on 
 
 3. Copy any `.gguf` model (e.g., `Qwen3-8B-Q4_K_M.gguf` or `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`) into the root of the **`SOL_MODELS`** drive, reboot, and select your USB drive from the UEFI boot menu.
 
+**Model recommendation for a Ryzen 5 5500 + RTX 4060 8 GB:** use Qwen3 8B Q4_K_M for better answers; use Qwen2.5 0.5B Q4_K_M when speed and storage matter most. The 0.5B model is much less reliable on factual questions and code, and prompt wording cannot remove that capability gap.
+
 ---
 
 ### Option 2 — NVIDIA CUDA Image (1-Command Local Build)
@@ -128,7 +130,7 @@ flowchart LR
     UEFI["UEFI Firmware<br/>EFI/BOOT/BOOTX64.EFI (UKI)"] --> INIT["Minimal Linux + BusyBox /init<br/>(RAM rootfs · loopback lo only)"]
     INIT --> DATA["Partition 2: SOL_DATA (ext4)<br/>nodev,nosuid,noexec<br/>SQLite history · FTS5 + vectors · docs"]
     INIT --> MODELS["Partition 3: SOL_MODELS (exFAT)<br/>ro,nodev,nosuid,noexec<br/>Large GGUF models (7B–32B+)"]
-    INIT --> CORE["SolOS Frontend & Rust Core (UID 1000)<br/>TUI · NVML Monitor · Auto VRAM · Autotune"]
+    INIT --> CORE["SolOS Runtime (Python · UID 1000)<br/>TUI · NVML Monitor · Auto VRAM · Autotune"]
     CORE <-->|"127.0.0.1:8080<br/>256-bit Bearer Key"| LLAMA["llama-server (C++ / CUDA / Vulkan)<br/>Flash Attn · KV Q8 · Speculative Decoding"]
     MODELS --> LLAMA
     DATA --> CORE
@@ -140,7 +142,7 @@ flowchart LR
 flowchart LR
     Q["User Prompt"] --> LEX["SQLite FTS5<br/>Lexical Top-12"]
     Q --> EMB["/v1/embeddings<br/>Query Vector"]
-    EMB --> SIM["Cosine Similarity<br/>(Rust SIMD / f32)"]
+    EMB --> SIM["Cosine Similarity<br/>(Python / f32)"]
     LEX --> RRF["Reciprocal Rank Fusion<br/>1 / (60 + rank) → Top-3"]
     SIM --> RRF
     RRF --> CTX["System Prompt + Rolling History<br/>+ Untrusted Excerpts"]
@@ -171,7 +173,7 @@ SolOS 2.0 applies proven LLM systems engineering techniques directly to the infe
 | **Automatic VRAM & OOM Fallback** | Hardcoded `-ngl` crashes with CUDA OOM on smaller GPUs | Native GGUF `*.block_count` parser + NVML free-VRAM estimator + progressive OOM step-down (`/camadas auto`) | **Zero-config GPU offload** across 4 GB – 24 GB GPUs |
 | **2-Phase Hardware Autotuning** | Optimal layers/threads vary widely per CPU/GPU/model | `/autotune [rapido\|completo]` runs coordinated layer sweep → thread sweep and persists best `(tok/s, -TTFT)` | **Automatic hardware-specific peak throughput** |
 | **Hybrid Semantic RAG + PDF** | Pure lexical search misses synonyms; external PDF libs bloat initrd | SQLite FTS5 + local `/v1/embeddings` + RRF fusion + pure-stdlib `zlib` PDF extractor (up to 32 MiB/file) | **Synonym-aware offline document retrieval** |
-| **Physical Core Pinning** | SMT/Hyper-Threading siblings compete for L1/L2 cache during CPU inference | `solos-hw` parses `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` to deduplicate physical cores | **Higher CPU/hybrid throughput & lower jitter** |
+| **Physical Core Discovery (prototype)** | SMT/Hyper-Threading siblings compete for L1/L2 cache during CPU inference | `solos-hw` parses `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`; the result is not yet applied to `llama-server` thread affinity | No throughput claim until integrated and measured |
 | **On-Demand Reasoning** | Always-on chain-of-thought slows simple queries | `/pensar` (`/think`) toggles `--reasoning on/off` (e.g., Qwen3 thinking mode) | **Fast answers by default, deep reasoning on demand** |
 
 ---
@@ -185,8 +187,8 @@ SolOS 2.0 introduces a **zero-external-dependency Rust workspace** (`Cargo.toml`
 | [`crates/solos-loader`](crates/solos-loader/src/lib.rs) | `lib` + `bin` (`solos-loader`) | Zero-copy/buffered GGUF v2/v3 metadata parser (`arch`, `block_count`), KV-aware VRAM layer estimator, Speculative Decoding Draft/Target pairer, and 4 MiB sequential USB page-cache prefetcher (`inspect` / `prefetch`) |
 | [`crates/solos-rag`](crates/solos-rag/src/lib.rs) | `lib` | Auto-vectorized `f32` cosine similarity (SIMD under `-O3`), SQLite-compatible binary vector packing, Reciprocal Rank Fusion (`rrf_fuse`), and UTF-8 boundary-safe smart text chunking |
 | [`crates/solos-hw`](crates/solos-hw/src/lib.rs) | `lib` | Linux sysfs physical CPU core deduplication (`parse_physical_cores`), `/proc/stat` & `/proc/meminfo` parsers, USB sector I/O rate calculator, and hardware sidebar renderer |
-| [`crates/solos-tui`](crates/solos-tui/src/main.rs) | `bin` (`solos`) | Native ANSI terminal frontend (`--version`, `--status`, `--models`, interactive REPL) integrating `solos-hw`, `solos-loader`, and `solos-rag` |
-| [`crates/sol-sync`](crates/sol-sync/src/lib.rs) | `lib` + `bin` (`sol-sync`) | Security-hardened optional GitHub file sync helper with volatile-zeroized `SecretToken` on `Drop`, anti-path-traversal validation (blocks `..`, absolute paths, `.git`), strict `https://api.github.com` allowlist, and pure-Rust Base64 encoder |
+| [`crates/solos-tui`](crates/solos-tui/src/main.rs) | `bin` (`solos`) | Standalone ANSI terminal prototype (`--version`, `--status`, `--models`, basic REPL); it does not call the chat inference runtime |
+| [`crates/sol-sync`](crates/sol-sync/src/lib.rs) | `lib` + `bin` (`sol-sync`) | Sync preparation prototype: validates paths and GitHub API URLs and encodes a local file; it does not perform an HTTP upload |
 
 ---
 
@@ -200,7 +202,7 @@ Every component in SolOS was chosen to minimize binary footprint, maximize deter
 | **Initramfs & Init** | **BusyBox** + POSIX `/bin/sh` ([init](init)) | Single static binary providing core Unix utilities, `mount`, `insmod`, `loadkeys`, `setfont`, and `poweroff` in < 2 MB |
 | **Bootloader** | **systemd-boot** (`linuxx64.efi.stub`) + `objcopy` | Packs kernel + initrd + cmdline + osrel into one reproducible Unified Kernel Image (`BOOTX64.EFI`) without GRUB |
 | **Inference Engine** | **llama.cpp** (`llama-server` b13269) | High-performance C++/CUDA/Vulkan GGUF inference, SSE streaming, Flash Attention, KV quantization, Speculative Decoding, and `/v1/embeddings` |
-| **Native Core (2.0)** | **Rust 1.88** (`Cargo` workspace, stdlib-only) | Memory-safe native binaries, SIMD vector search, GGUF inspection, physical core topology pinning, and zeroized secrets with zero external crate bloat |
+| **Rust Utilities (2.0-alpha)** | **Rust 1.88** (`Cargo` workspace, stdlib-only) | Standalone prototypes for GGUF inspection, vector helpers, hardware parsing, and sync preparation; not wired into the booted chat runtime |
 | **Orchestrator & TUI (1.0)** | **Python 3.12** (`curses`, `ctypes`, `sqlite3`, `urllib`) | Rapid development of the TUI dashboard, NVML ctypes bindings, FTS5/vector SQLite storage, and zero-dependency stdlib execution |
 | **GPU Telemetry** | **NVIDIA NVML** (`libnvidia-ml.so.1`) + Linux `/proc` & `/sys` | Direct 1 Hz queries for GPU load, VRAM, temperature, power draw (W), clocks, and fan speed with < 0.12% CPU overhead |
 | **Virtualization & QA** | **QEMU** + **OVMF** (UEFI) + **SeaBIOS** | Headless automated UEFI boot smoke tests (`smoke.py`), virtual USB keyboard testing (`abnt2`), and screenshot capture |
@@ -240,8 +242,8 @@ Median of 5 generations per round after warmup (`Qwen2.5 0.5B`, `24/25` CUDA lay
 | KV Cache Memory | FP16 baseline | **Quantized `q8_0` / `q4_0` (~50–75% smaller)** |
 | Decoding Acceleration | Standard autoregressive | **Speculative Decoding (`-md <draft.gguf>`)** |
 | GPU Backends | CPU + NVIDIA CUDA | **CPU + NVIDIA CUDA + Open-Source Vulkan** |
-| Vector Search Engine | Python loop | **Rust SIMD (`solos-rag`)** |
-| Core Runtime Footprint | Python 3.12 (~45 MiB initrd / ~51 MiB RAM) | **Native Rust workspace (~6 MiB / ~8–12 MiB RAM)** |
+| Vector Search Engine | Python | **Python runtime; Rust cosine/RRF helpers remain standalone** |
+| Core Runtime Footprint | Python 3.12 | **Not yet migrated or measured; booted chat remains Python** |
 
 ---
 
@@ -271,7 +273,7 @@ Median of 5 generations per round after warmup (`Qwen2.5 0.5B`, `24/25` CUDA lay
 | **SolOS 0.5** | Large/multi-part GGUF support & hybrid semantic RAG + PDF | ✅ Implemented |
 | **SolOS 0.6** | Custom minimal Linux kernel config (`kernel/solos.config`) & `zstd` initrd | ✅ Implemented |
 | **SolOS 1.0** | Stable distributable release, universal USB installer, Docker & CI | ✅ Released ([v1.0.0](https://github.com/LirielC/SolOS/releases/tag/v1.0.0)) |
-| **SolOS 2.0** | Speculative Decoding, Flash Attn + KV Q8, Vulkan GPU, instant cancel & native Rust workspace (`crates/`) | ✅ Implemented (2.0-alpha) |
+| **SolOS 2.0** | Speculative Decoding, Flash Attn + KV Q8, Vulkan build profile, instant cancel & Rust utilities | ⚠️ Alpha: inference features are in the Python runtime; Rust crates are standalone prototypes, not a replacement chat runtime |
 
 ---
 
@@ -283,7 +285,7 @@ SolOS is designed from the ground up as an **air-gapped offline appliance**:
 - **Authenticated Local Inference:** `llama-server` uses a freshly generated 256-bit random bearer token per boot (`--api-key`), `--offline`, and proxy/redirect blocking.
 - **Unprivileged Execution:** runs under `setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs` with `umask 0077`.
 - **Internal Storage Isolation:** AHCI/NVMe drivers are omitted from the initramfs; `init` restricts mounts to verified USB-bus partitions matching the embedded `SOL_DATA` UUID (`nodev,nosuid,noexec`).
-- **Hardened Optional Sync (`sol-sync`):** in SolOS 2.0, optional GitHub export logic is isolated in a dedicated Rust binary with volatile token zeroization on `Drop`, path-traversal rejection, and a hardcoded `https://api.github.com` allowlist.
+- **Sync Preparation Prototype (`sol-sync`):** validates a GitHub API URL and local path and prepares Base64 metadata; it does not upload or synchronize files. Do not treat it as an active sync feature.
 
 See **[SECURITY.md](SECURITY.md)** for the full threat model, known limitations (unsigned EFI / Secure Boot, cleartext local SQLite), and vulnerability reporting policy.
 
@@ -297,7 +299,7 @@ cargo test --workspace
 bash kernel.sh --check-only
 ```
 
-All **44 Python unit tests** and **12 Rust workspace tests** run cleanly on both Windows and Linux with **zero external dependencies**. See [VALIDATION.md](VALIDATION.md) for QEMU UEFI end-to-end tests and physical boot verification steps.
+See [VALIDATION.md](VALIDATION.md) for model evaluation, F4 benchmarks, USB updates, and physical boot verification.
 
 ---
 

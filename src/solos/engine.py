@@ -6,7 +6,7 @@ import struct
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .database import clean
@@ -310,6 +310,10 @@ class Engine:
             if "no usable GPU" in line or "no CUDA-capable device" in line:
                 info["backend"] = "CPU"
             low = line.lower()
+            if re.search(r"\b(?:error|failed|invalid|missing)\b", low) or re.search(r"\sE\s", line):
+                info["load_error"] = clean(line.strip())[-250:]
+            if "cache type" in low and "does not divide n_embd_head_" in low:
+                info["kv_incompatible"] = True
             if (
                 "out of memory" in low
                 or "cudamalloc failed" in low
@@ -388,7 +392,15 @@ class Engine:
                 if self.cancelled.is_set():
                     raise Cancelled()
                 if self.process.poll() is not None:
-                    raise RuntimeError("Falha ao carregar. Tente /camadas 0 ou outro GGUF.")
+                    code = self.process.returncode
+                    self.stop()
+                    if self.info.get("oom"):
+                        reason = "memória insuficiente para o perfil solicitado"
+                    elif self.info.get("kv_incompatible"):
+                        reason = "cache KV incompatível com o GGUF"
+                    else:
+                        reason = self.info.get("load_error", f"llama-server encerrou com código {code}")
+                    raise RuntimeError(f"Falha ao carregar {model.name}: {reason}")
                 try:
                     with HTTP.open(self.request("/v1/models"), timeout=2) as r:
                         if json.load(r).get("data") and self.process.poll() is None:
@@ -406,34 +418,44 @@ class Engine:
 
     def start(self, model, layers, vram_mib=None, draft=None):
         config = layers if isinstance(layers, Config) else Config(int(layers))
+        split = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", model.name, re.IGNORECASE)
+        if split:
+            prefix, part, total = split.groups()
+            if int(part) != 1 or not 1 <= int(total) <= 999:
+                raise ValueError("Selecione a primeira parte de um GGUF dividido válido")
+            for index in range(1, int(total) + 1):
+                name = f"{prefix}-{index:05d}-of-{total}{model.suffix}"
+                if not model.with_name(name).is_file():
+                    raise ValueError(f"Parte ausente do GGUF: {name}")
+        if not model.is_file():
+            raise ValueError(f"Arquivo GGUF ausente: {model.name}")
         with model.open("rb") as f:
             if f.read(4) != b"GGUF":
                 raise ValueError("Cabeçalho GGUF inválido")
         if not config.auto:
-            if draft is not None:
-                self._launch(model, config, config.layers, draft=draft)
-            else:
-                self._launch(model, config, config.layers)
+            self._launch_compatible(model, config, config.layers, draft)
             return
         total_layers = gguf_layers(model)
-        free_mib = vram_info()[0] if vram_mib is None else vram_mib
+        if vram_mib is None:
+            # Measure the VRAM available to the new process after releasing the old model.
+            self.stop()
+            free_mib = vram_info()[0]
+        else:
+            free_mib = vram_mib
         target = estimate_layers(
             model, config.context, free_mib, total_layers, kv_quant=config.kv_quant
         )
         fallback = False
         while True:
             try:
-                if draft is not None:
-                    self._launch(model, config, target, draft=draft)
-                else:
-                    self._launch(model, config, target)
+                self._launch_compatible(model, config, target, draft)
                 self.info["auto"] = True
                 self.info["requested_layers"] = target
                 if fallback:
                     self.info["oom_fallback"] = True
                 return
             except RuntimeError:
-                if self.cancelled.is_set():
+                if self.cancelled.is_set() or not self.info.get("oom"):
                     raise
                 nxt = _step_down_layers(target, total_layers)
                 if nxt is None:
@@ -441,7 +463,17 @@ class Engine:
                 fallback = True
                 target = nxt
 
-    def generate(self, messages, emit=lambda _: None, benchmark=False):
+    def _launch_compatible(self, model, config, layers, draft):
+        options = {"draft": draft} if draft is not None else {}
+        try:
+            self._launch(model, config, layers, **options)
+        except RuntimeError:
+            if self.cancelled.is_set() or config.kv_quant == "f16" or not self.info.get("kv_incompatible"):
+                raise
+            self._launch(model, replace(config, kv_quant="f16"), layers, **options)
+            self.info["kv_fallback"] = "f16"
+
+    def generate(self, messages, emit=lambda _: None, benchmark=False, evaluation=False):
         if not self.process or self.process.poll() is not None:
             raise RuntimeError("Selecione um modelo com /usar N")
         params = dict(
@@ -451,8 +483,9 @@ class Engine:
             temperature=0.35,
             max_tokens=int(os.getenv("SOL_TOKENS", "1024")),
         )
-        if benchmark:
-            params.update(temperature=0, seed=42, cache_prompt=False, max_tokens=128)
+        if benchmark or evaluation:
+            params.update(temperature=0, seed=42, cache_prompt=False)
+            params["max_tokens"] = 128 if benchmark else 512
         req = self.request("/v1/chat/completions", json.dumps(params).encode())
         self.stats = {}
         self.idle.clear()

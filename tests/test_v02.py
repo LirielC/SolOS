@@ -107,14 +107,35 @@ class Upgrade(unittest.TestCase):
     def test_rollback(self):
         app = self.app
         old = app.current
+        app.engine.process = object()
+        app.engine.config = Config(12)
+
+        def load_after_stop(model, config):
+            if model != old:
+                app.engine.process = None
+                raise RuntimeError("GGUF")
+
         with (
             patch.object(app, "ready", return_value=True),
-            patch.object(app.engine, "start", side_effect=[RuntimeError("GGUF"), None]) as load,
+            patch.object(app.engine, "start", side_effect=load_after_stop) as load,
         ):
             with self.assertRaises(RuntimeError):
                 app.load(self.root / "other", Config())
             self.assertEqual(load.call_args.args, (old, Config(12)))
             self.assertEqual(app.current, old)
+
+    def test_missing_split_keeps_running_model(self):
+        app = self.app
+        old = app.current
+        running = object()
+        app.engine.process = running
+        first = self.root / "new-00001-of-00002.gguf"
+        first.write_bytes(b"GGUF")
+        with patch.object(app, "ready", return_value=True):
+            with self.assertRaisesRegex(ValueError, "new-00002-of-00002.gguf"):
+                app.load(first, Config())
+        self.assertIs(app.engine.process, running)
+        self.assertEqual(app.current, old)
 
     def test_benchmark_restore(self):
         app = self.app

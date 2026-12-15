@@ -91,6 +91,27 @@ class VramManagementTests(unittest.TestCase):
         with patch("ctypes.CDLL", side_effect=OSError):
             self.assertEqual(vram_info(), (None, None))
 
+    def test_auto_vram_is_measured_after_old_model_stops(self):
+        model = self.root / "models" / "qwen3-8b-q4_k_m.gguf"
+        make_gguf(model)
+        engine = Engine()
+        engine.process = object()
+
+        def stop():
+            engine.process = None
+
+        def sample():
+            self.assertIsNone(engine.process)
+            return 7600, 8188
+
+        with (
+            patch.object(engine, "stop", side_effect=stop),
+            patch("solos.engine.vram_info", side_effect=sample),
+            patch.object(engine, "_launch") as launch,
+        ):
+            engine.start(model, Config(layers=999, auto=True))
+        self.assertEqual(launch.call_args.args[2], 999)
+
     def test_app_camadas_auto_command(self):
         app = sol.App(self.root)
         app.mem = sol.Memory(self.root)

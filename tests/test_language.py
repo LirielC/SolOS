@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 import sol
-from solos.database import language_hint
+from solos.database import language_hint, system_prompt
+from scripts.evaluate_chat import CASES
 
 
 class Conversation(unittest.TestCase):
@@ -56,3 +57,26 @@ class Conversation(unittest.TestCase):
         self.assertEqual(language_hint("Olá, você está bem?", "auto"), "pt")
         self.assertEqual(language_hint("How are you?", "auto"), "en")
         self.assertEqual(sol.clean("ação café avô à Ç É ã"), "ação café avô à Ç É ã")
+
+    def test_runtime_context_reaches_chat_prompt(self):
+        self.app.engine.info = {"backend": "CUDA", "layers": "37/37"}
+        self.app.gpu_name = "NVIDIA GeForce RTX 4060"
+        self.app.ready = lambda: True
+        messages = []
+        self.app.engine.generate = lambda prompt, emit: messages.extend(prompt) or "OK"
+        self.app.execute("Você aprende enquanto conversamos?")
+        prompt = messages[0]["content"]
+        for fact in ("SolOS", "offline", "RTX 4060", "CUDA", "37/37", "does not update"):
+            self.assertIn(fact, prompt)
+
+    def test_identity_prompt_avoids_unrequested_specifics(self):
+        prompt = system_prompt("Quem é Taylor Swift?", "auto", [])
+        self.assertIn("one short sentence", prompt)
+        self.assertIn("awards, records, statistics, and examples unless asked", prompt)
+
+    def test_quality_check_covers_both_languages_and_requested_tasks(self):
+        cases = {case_id: (question, lang) for case_id, question, lang in CASES}
+        self.assertEqual(
+            {lang for _, _, lang in CASES}, {"pt", "en"}
+        )
+        self.assertTrue({"pt_greeting", "en_greeting", "pt_math", "en_code"}.issubset(cases))
